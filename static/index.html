@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Loopvault</title>
+<title>Gif Loopvault</title>
 <style>
   /* GitHub's structure and type, Imgur's cards and green. */
   :root, [data-theme=dark] {
@@ -65,8 +65,25 @@
   .chip:disabled { opacity: .4; cursor: not-allowed; }
   .note { color: var(--dim); font-size: 13px; min-height: 20px; margin: 6px 0 12px; }
   .note .bad { color: var(--bad); }
-  label.safe + label.safe { margin-left: 12px; }
-  label.safe { margin-left: auto; color: var(--dim); font-size: 13px; display: flex; gap: 8px; align-items: center; }
+  .opts { margin-left: auto; display: flex; gap: 8px 14px; flex-wrap: wrap; }
+  .drop { display: block; border: 2px dashed var(--line); border-radius: 12px; padding: 36px 20px; text-align: center; color: var(--dim); cursor: pointer; background: var(--panel); }
+  .drop:hover, .drop:focus-within { border-color: var(--link); }
+  .drop b { display: block; color: var(--text); font-size: 17px; margin-bottom: 4px; }
+  .drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .job { display: flex; gap: 16px; align-items: center; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 12px; margin-top: 12px; flex-wrap: wrap; }
+  .job img { width: 150px; height: 110px; object-fit: contain; background: var(--raised); border-radius: 6px; }
+  .job .info { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
+  .job .info small { display: block; color: var(--dim); font-size: 13px; margin-top: 3px; }
+  .job .do { display: flex; gap: 8px; flex-wrap: wrap; }
+  .job .do button { background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  .job .do button.main { background: var(--accent); color: var(--accent-ink); }
+  .job .do button:disabled { opacity: .5; cursor: default; }
+  .dropping { position: fixed; inset: 12px; z-index: 70; border: 3px dashed var(--link); border-radius: 16px; background: color-mix(in srgb, var(--bg) 82%, transparent); display: grid; place-items: center; font-size: 22px; font-weight: 600; pointer-events: none; }
+  .ideas { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 16px; }
+  .suggest div.clear { color: var(--link); font-size: 13px; border-top: 1px solid var(--line); }
+  .toast button { background: none; border: 0; color: var(--link); font: inherit; font-weight: 600; cursor: pointer; margin-left: 10px; padding: 0; }
+  .toast.show.act { pointer-events: auto; }
+  label.safe { color: var(--dim); font-size: 13px; display: flex; gap: 8px; align-items: center; }
   main { padding-top: 0; }
   .sticky { position: sticky; top: var(--hdr, 61px); z-index: 4; background: var(--bg); padding: 16px 4px 2px; margin: 0 -4px; border-bottom: 1px solid transparent; }
   .grid { display: flex; gap: 16px; align-items: flex-start; }
@@ -76,7 +93,7 @@
   .card.broken { display: none; }
   .media { position: relative; min-height: 80px; cursor: pointer; background: var(--raised); }
   .media img, .media canvas, .media video { display: block; width: 100%; height: auto; }
-  .card:not(.playing) .media::after { content: "GIF"; position: absolute; top: 8px; left: 8px; font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,.6); color: #fff; }
+  .card:not(.playing) .media::after { content: attr(data-kind); position: absolute; top: 8px; left: 8px; font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,.6); color: #fff; }
   .meta { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--line); }
   .meta .title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta .src { font-size: 11px; color: var(--dim); border: 1px solid var(--line); border-radius: 2em; padding: 0 7px; }
@@ -124,7 +141,7 @@ async function putSetting(body, msg) {
   catch (err) { toast(err.message); }
 }
 const DESKTOP = !!window.LOOPVAULT_DESKTOP;
-const state = { email: null, tab: 'search', results: [], saved: [], sources: { all: [], enabled: [] }, picked: new Set(), loginEmail: '', codeSent: false, query: '', errors: {}, safe: 'moderate', quality: 'standard', savedFilter: '' };
+const state = { email: null, tab: 'search', results: [], saved: [], sources: { all: [], enabled: [] }, picked: new Set(), loginEmail: '', codeSent: false, query: '', errors: {}, safe: 'moderate', quality: 'standard', format: localStorage.getItem('loopvault-format') || '', jobs: [], savedFilter: '' };
 const SOURCE_NAMES = { giphy: 'Giphy', tenor: 'Tenor', imgur: 'Imgur', google: 'Google Images', bing: 'Bing', klipy: 'Klipy', reddit: 'Reddit' };
 const KEY_HELP = { google: 'Add a SerpApi key in Settings to search Google Images', klipy: 'Add a Klipy key to turn this on', reddit: 'Add a Reddit app ID and secret to turn this on' };
 
@@ -134,7 +151,11 @@ async function api(path, opts = {}) {
   if (!res.ok) throw new Error(body.error || `Error ${res.status}`);
   return body;
 }
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); }
+function toast(msg, label, action) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show'); t.classList.toggle('act', !!action);
+  if (action) { const b = document.createElement('button'); b.textContent = label; b.onclick = () => { t.classList.remove('show', 'act'); action(); }; t.appendChild(b); }
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show', 'act'), action ? 6000 : 2200);
+}
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const key = g => `${g.source}:${g.source_id ?? g.id}`;
 
@@ -144,22 +165,26 @@ function render() {
   if (!state.email) { app.innerHTML = signinView() + modal; bindSignin(); bindSettings(); return; }
   app.innerHTML = `
     <header>
-      <div class="logo">loop<span>vault</span></div>
+      <div class="logo">gif loop<span>vault</span></div>
       <nav>
         <button data-tab="search" class="${state.tab === 'search' ? 'on' : ''}">Search</button>
         <button data-tab="saved" class="${state.tab === 'saved' ? 'on' : ''}">Saved <span class="count" id="savedCount">${state.saved.length}</span></button>
+        <button data-tab="convert" class="${state.tab === 'convert' ? 'on' : ''}">Convert</button>
       </nav>
       <div class="who"><select class="theme" id="theme" title="Theme">${[['dark','Dark'],['light','Light'],['oled','OLED black']].map(([v,l]) => `<option value="${v}" ${document.documentElement.dataset.theme === v ? 'selected' : ''}>${l}</option>`).join('')}</select> ${esc(state.email)} ${DESKTOP ? '<button class="link" data-settings>Settings</button>' : ''} <button class="link" id="logout">Sign out</button></div>
     </header>
-    <main><div class="sticky">${state.tab === 'search' ? searchBar() : savedBar()}</div><div id="results"></div></main>${modal}`;
+    <main><div class="sticky">${{ search: searchBar, saved: savedBar, convert: convertBar }[state.tab]()}</div><div id="results"></div></main>${modal}`;
   document.documentElement.style.setProperty('--hdr', $('header').offsetHeight + 'px');
   bindSettings();
   $('#theme').onchange = e => { applyTheme(e.target.value); putSetting({ theme: e.target.value }, 'Theme saved to your account'); };
   app.querySelectorAll('nav button').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; render(); });
   $('#logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); state.email = null; render(); };
   if (state.tab === 'search') bindSearch();
+  if (state.tab === 'convert') { bindConvert(); renderJobs(); return; }
   const sf = $('#savedFilter');
   if (sf) sf.oninput = () => { state.savedFilter = sf.value; renderGrid(); };
+  const ss = $('#savedSource'); if (ss) ss.onchange = () => { state.savedSource = ss.value; renderGrid(); };
+  const so = $('#savedSort'); if (so) so.onchange = () => { localStorage.setItem(SORT_KEY, so.value); renderGrid(); };
   const of = $('#openFolder'); if (of) of.onclick = () => api('/desktop/open-folder', { method: 'POST' });
   renderGrid();
 }
@@ -168,7 +193,7 @@ function signinView() {
   const expired = new URLSearchParams(location.search).get('login') === 'expired';
   if (!state.codeSent) return `
     <form class="signin" id="emailForm">
-      <h1>Sign in to loop<b style="color:var(--accent)">vault</b></h1><div class="box">
+      <h1>Sign in to gif loop<b style="color:var(--accent)">vault</b></h1><div class="box">
       <p>Search GIFs from everywhere and keep the good ones. Enter your email and we'll send you a sign-in link. No password.</p>
       ${expired ? '<p style="color:var(--bad)">That link has expired or was already used. Ask for a new one.</p>' : ''}
       <input type="email" id="email" placeholder="you@example.com" required autofocus value="${esc(state.loginEmail)}">
@@ -220,13 +245,15 @@ function searchBar() {
       <select id="safe">${['strict', 'moderate', 'off'].map(l => `<option value="${l}" ${state.safe === l ? 'selected' : ''}>${{ strict: 'Strict', moderate: 'Moderate', off: 'Off (18+)' }[l]}</option>`).join('')}</select></label>`;
   const quality = `<label class="safe" title="Data saver plays a GIF only when you click it. Best quality plays the full-size original.">Quality
       <select id="quality">${[['saver', 'Data saver'], ['standard', 'Standard'], ['best', 'Best']].map(([v, l]) => `<option value="${v}" ${state.quality === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+  const format = `<label class="safe" title="WebP finds animated WebP files. Imgur and Reddit don't have them.">Type
+      <select id="format">${[['', 'GIF + WebP'], ['gif', 'GIF only'], ['webp', 'WebP only']].map(([v, l]) => `<option value="${v}" ${state.format === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
   return `
     <form class="search" id="searchForm">
       <input id="q" type="search" placeholder="Search GIFs: 'mind blown', 'happy dance'…" value="${esc(state.query)}" autofocus autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest">
       <div class="suggest" id="suggest" role="listbox" hidden></div>
       <button class="btn" type="submit">Search</button>
     </form>
-    <div class="chips">${chips}<a class="chip" id="googleWeb" href="#" title="Opens Google Images (animated) in your browser. Free: doesn't use SerpApi searches.">Google in browser ↗</a>${safe}${quality}</div>
+    <div class="chips">${chips}<a class="chip" id="googleWeb" href="#" title="Opens Google Images (animated) in your browser. Free: doesn't use SerpApi searches.">Google in browser ↗</a><span class="opts">${format}${safe}${quality}</span></div>
     <div class="note" id="note">${errorsText()}</div>`;
 }
 
@@ -240,7 +267,7 @@ function settingsView() {
   return `<div class="modal"><form id="settingsForm">
     <h2>Settings</h2>
     ${problems ? `<div class="problems">${problems}</div>` : ''}
-    <label class="row"><input type="checkbox" id="runServer" ${st.run_server ? 'checked' : ''}> Run the Loopvault server inside this app</label>
+    <label class="row"><input type="checkbox" id="runServer" ${st.run_server ? 'checked' : ''}> Run the Gif Loopvault server inside this app</label>
     <div id="remote" style="${st.run_server ? 'display:none' : ''}">
       <label for="srv">Hosted server address (to sync with the website and other PCs)</label>
       <input type="text" id="srv" placeholder="https://gifs.example.com" value="${esc(st.server && st.server !== 'https://' ? st.server : '')}">
@@ -253,7 +280,7 @@ function settingsView() {
       <label for="rid">Reddit app ID</label><input type="text" id="rid" value="${esc(st.reddit_id)}" autocomplete="off">
       <label for="rsec">Reddit app secret</label><input type="password" id="rsec" value="${esc(st.reddit_secret)}" autocomplete="off">
     </div>
-    <p style="color:var(--dim);font-size:13px;margin:16px 0 0">Hotkey: ${esc(state.hotkey || '')} opens Loopvault from anywhere. Closing the window keeps it in the tray. Saving restarts Loopvault.</p>
+    <p style="color:var(--dim);font-size:13px;margin:16px 0 0">Hotkey: ${esc(state.hotkey || '')} opens Gif Loopvault from anywhere. Closing the window keeps it in the tray. Saving restarts the app.</p>
     <div class="actions"><button type="button" class="ghost" id="cancelSettings">Cancel</button><button class="btn" type="submit">Save</button></div>
   </form></div>`;
 }
@@ -268,27 +295,37 @@ function bindSettings() {
   f.onsubmit = async e => {
     e.preventDefault();
     const body = { run_server: $('#runServer').checked, server: $('#srv').value, giphy_key: $('#giphy').value, klipy_key: $('#klipy').value, reddit_id: $('#rid').value, reddit_secret: $('#rsec').value, serpapi_key: $('#serp').value };
-    try { await api('/desktop/settings', { method: 'POST', body: JSON.stringify(body) }); toast('Restarting Loopvault…'); }
+    try { await api('/desktop/settings', { method: 'POST', body: JSON.stringify(body) }); toast('Restarting Gif Loopvault…'); }
     catch (err) { toast(err.message); }
   };
 }
 
+const SORT_KEY = 'loopvault-saved-sort';
 function visibleSaved() {
   const words = state.savedFilter.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return state.saved;
-  return state.saved.filter(g => { const text = `${g.title} ${g.source} ${SOURCE_NAMES[g.source] || ''}`.toLowerCase(); return words.every(w => text.includes(w)); });
+  const sort = localStorage.getItem(SORT_KEY) || 'new';
+  const list = state.saved.filter(g => !state.savedSource || g.source === state.savedSource);
+  if (sort === 'old') list.reverse();
+  if (sort === 'title') list.sort((a, b) => (a.title || '\uffff').localeCompare(b.title || '\uffff', undefined, { sensitivity: 'base', numeric: true }));
+  if (!words.length) return list;
+  return list.filter(g => { const text = `${g.title} ${g.source} ${SOURCE_NAMES[g.source] || ''}`.toLowerCase(); return words.every(w => text.includes(w)); });
 }
 
 function savedBar() {
+  const sources = [...new Set(state.saved.map(g => g.source))].sort(), sort = localStorage.getItem(SORT_KEY) || 'new';
+  if (!sources.includes(state.savedSource)) state.savedSource = '';
   const where = DESKTOP ? ` A copy of each is kept in ${esc(state.folder)}\\Saved. <button class="link" id="openFolder">Open folder</button>` : '';
   return `<form class="search" onsubmit="return false"><input id="savedFilter" type="search" placeholder="Search your ${state.saved.length} saved GIFs by title or source" value="${esc(state.savedFilter)}"></form>
+    <div class="chips"><span class="opts">
+      <label class="safe">Source <select id="savedSource"><option value="">All</option>${sources.map(s => `<option value="${esc(s)}" ${state.savedSource === s ? 'selected' : ''}>${esc(SOURCE_NAMES[s] || s)}</option>`).join('')}</select></label>
+      <label class="safe">Sort <select id="savedSort">${[['new', 'Newest first'], ['old', 'Oldest first'], ['title', 'Title A–Z']].map(([v, l]) => `<option value="${v}" ${sort === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label></span></div>
     <div class="note">Saved here follows you to any device you sign in on.${where}</div>`;
 }
 
 // ---------- results grid: masonry columns, still frames until hovered, endless scrolling ----------
 
 let cols = [], colH = [];
-const currentList = () => state.tab === 'search' ? state.results : visibleSaved();
+const currentList = () => state.tab !== 'saved' ? state.results : visibleSaved();
 const colCount = () => Math.max(1, Math.floor((($('#results')?.clientWidth || 1000) + 12) / 252));
 
 function emptyMsg() {
@@ -297,10 +334,17 @@ function emptyMsg() {
   return state.query ? 'Nothing found. Try other words.' : 'Search for a feeling, a show, a reaction.';
 }
 
+const IDEAS = ['happy dance', 'mind blown', 'thank you', 'good morning', 'facepalm', 'high five', 'eye roll', 'celebrate', 'cute cat', 'awkward'];
+
 function renderGrid() {
-  const box = $('#results'); if (!box) return;
+  const box = $('#results'); if (!box || state.tab === 'convert') return;
   const list = currentList();
-  if (!list.length) { box.innerHTML = `<div class="empty">${emptyMsg()}</div>`; cols = []; return; }
+  if (!list.length) {
+    const ideas = state.tab === 'search' && !state.query && !state.searching;
+    box.innerHTML = `<div class="empty">${emptyMsg()}${ideas ? `<div class="ideas">${IDEAS.map(t => `<button class="chip">${t}</button>`).join('')}</div>` : ''}</div>`;
+    box.querySelectorAll('.ideas button').forEach(b => b.onclick = () => pickSuggestion(b.textContent));
+    cols = []; return;
+  }
   box.innerHTML = `<div class="grid">${'<div class="col"></div>'.repeat(colCount())}</div><div id="more" class="more"></div>`;
   cols = [...box.querySelectorAll('.col')]; colH = cols.map(() => 0);
   appendCards(list, 0);
@@ -316,6 +360,8 @@ function appendCards(list, start) {
   });
 }
 
+const isWebp = u => /\.webp$/i.test(u.split(/[?#]/)[0]);
+
 // First frames are drawn only for cards near the screen.
 const frameObserver = new IntersectionObserver(entries => entries.forEach(e => {
   if (!e.isIntersecting) return;
@@ -328,7 +374,7 @@ function makeCard(g, isSaved) {
   card.className = 'card';
   card.dataset.key = key(g);
   const media = document.createElement('div');
-  media.className = 'media';
+  media.className = 'media'; media.dataset.kind = isWebp(g.url) ? 'WebP' : 'GIF';
   if (g.width && g.height) media.style.aspectRatio = `${g.width} / ${g.height}`;
   if (g.still) {
     const im = new Image();
@@ -401,6 +447,7 @@ async function cardAction(b, g) {
   if (act === 'open') openUrl(g.url);
   if (act === 'lens') openUrl(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(g.url)}`);
   if (act === 'like') moreLikeThis(g);
+  if (act === 'conv') convertLink(g.url, g.title);
   if (act === 'dl' && DESKTOP) {
     try { const r = await api(`/api/download?url=${encodeURIComponent(g.url)}&name=${encodeURIComponent(g.title || 'gif')}`); toast('Saved to ' + r.saved_to); }
     catch (err) { toast(err.message); }
@@ -408,7 +455,7 @@ async function cardAction(b, g) {
   if (act === 'save') {
     const existing = state.saved.find(s => key(s) === key(g));
     try {
-      if (existing) { await api(`/api/saved/${existing.id}`, { method: 'DELETE' }); toast('Removed'); }
+      if (existing) { await api(`/api/saved/${existing.id}`, { method: 'DELETE' }); toast('Removed', 'Undo', () => undoRemove(existing)); }
       else { await api('/api/saved', { method: 'POST', body: JSON.stringify({ source: g.source, id: g.source_id ?? g.id, title: g.title, url: g.url, preview: g.preview, width: g.width, height: g.height }) }); toast('Saved'); }
       await loadSaved();
       const nowSaved = !existing;
@@ -418,6 +465,14 @@ async function cardAction(b, g) {
       if (state.tab === 'saved') renderGrid();
     } catch (err) { toast(err.message); }
   }
+}
+
+// Saves a removed GIF again, in its old place.
+async function undoRemove(g) {
+  try {
+    await api('/api/saved', { method: 'POST', body: JSON.stringify({ source: g.source, id: g.source_id, title: g.title, url: g.url, preview: g.preview, width: g.width, height: g.height }) });
+    await loadSaved(); render(); toast('Back in Saved');
+  } catch (err) { toast(err.message); }
 }
 
 // ---------- copying, the right-click menu, more like this ----------
@@ -481,6 +536,7 @@ async function openMenu(x, y, g, card) {
     <button data-act="link" role="menuitem">Copy link</button>
     <button data-act="save" role="menuitem">${isSaved ? 'Remove from Saved' : 'Save'}</button>
     <button data-act="dl" role="menuitem">Download</button>
+    <button data-act="conv" role="menuitem">${isWebp(g.url) ? 'Convert to GIF or WebM' : 'Convert to WebM'}</button>
     <button data-act="open" role="menuitem">Open original ↗</button>
     <div class="dims">${esc(SOURCE_NAMES[g.source] || g.source)}${g.width && g.height ? ` · ${g.width}×${g.height}` : ''}</div>`;
   document.body.appendChild(m);
@@ -500,7 +556,186 @@ async function openMenu(x, y, g, card) {
 }
 addEventListener('click', e => { if (!e.target.closest('.ctx')) closeMenu(); });
 addEventListener('scroll', closeMenu, { passive: true });
-addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeMenu();
+  // "/" or Ctrl+F jumps to the search box.
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+  const box = $('#q') || $('#savedFilter') || $('#link');
+  if (box && !state.settingsOpen && ((e.key === '/' && !typing) || (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f'))) { e.preventDefault(); box.focus(); box.select(); }
+});
+
+// ---------- converting WebP and GIF files ----------
+
+const EXT = { 'image/gif': 'gif', 'image/webp': 'webp', 'video/webm': 'webm' };
+const fileSize = n => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
+
+function convertBar() {
+  return `<form class="search" id="linkForm"><input id="link" type="text" inputmode="url" autocomplete="off" placeholder="Paste a link to a WebP or GIF"><button class="btn" type="submit">Get</button></form><div class="note"></div>`;
+}
+
+function bindConvert() {
+  $('#linkForm').onsubmit = e => { e.preventDefault(); const v = $('#link').value.trim(); if (v) { $('#link').value = ''; convertLink(v); } };
+  $('#results').innerHTML = `<label class="drop"><input type="file" id="files" accept=".webp,.gif,image/webp,image/gif" multiple><b>Drop WebP or GIF files here</b>or click to choose. You can drop them anywhere in the window.</label><div id="jobs"></div>`;
+  $('#files').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+}
+
+function renderJobs() {
+  const box = $('#jobs'); if (!box) return;
+  box.replaceChildren(...state.jobs.map(j => {
+    const el = document.createElement('div'); el.className = 'job';
+    if (!j.blob) { el.innerHTML = `<div class="info">${esc(j.name)}<small>Getting it…</small></div>`; return el; }
+    const webp = j.blob.type === 'image/webp', off = j.busy ? 'disabled' : '';
+    el.innerHTML = `<img src="${j.src}" alt="">
+      <div class="info">${esc(j.name)}<small>${webp ? 'WebP' : 'GIF'}${j.w ? ` · ${j.w}×${j.h}` : ''} · ${fileSize(j.blob.size)}</small><small>${esc(j.busy || j.done || '')}</small></div>
+      <div class="do">${webp ? `<button class="main" data-do="gif" ${off}>Save as GIF</button>` : ''}<button class="${webp ? '' : 'main'}" data-do="webm" ${off}>Save as WebM</button>${DESKTOP ? `<button data-do="copy" ${off}>Copy GIF</button>` : ''}<button data-do="remove" ${off}>Remove</button></div>`;
+    el.querySelectorAll('button').forEach(b => b.onclick = () => runJob(j, b.dataset.do));
+    return el;
+  }));
+}
+
+async function fillJob(j, bytes) {
+  const b = new Uint8Array(bytes), head = String.fromCharCode(...b.subarray(0, 12));
+  const type = head.startsWith('GIF8') ? 'image/gif' : head.startsWith('RIFF') && head.endsWith('WEBP') ? 'image/webp' : '';
+  if (!type) throw new Error(`${j.name} isn't a WebP or GIF`);
+  j.blob = new Blob([b], { type }); j.src = URL.createObjectURL(j.blob);
+  const im = new Image(); im.src = j.src;
+  await im.decode().catch(() => { throw new Error(`${j.name} is damaged`); });
+  j.w = im.naturalWidth; j.h = im.naturalHeight;
+}
+
+async function addJob(name, getBytes) {
+  const j = { name, made: {} };
+  state.jobs.unshift(j);
+  if (state.tab !== 'convert') { state.tab = 'convert'; render(); } else renderJobs();
+  window.scrollTo(0, 0);
+  try { await fillJob(j, await getBytes()); }
+  catch (err) { state.jobs = state.jobs.filter(x => x !== j); toast(err.message); }
+  renderJobs();
+}
+
+const addFiles = files => Promise.all(files.map(f => addJob(f.name.replace(/\.(webp|gif)$/i, ''), () => f.arrayBuffer())));
+
+function convertLink(link, title) {
+  const url = link.replace(/^http:/i, 'https:');
+  let name = title;
+  if (!name) try { name = decodeURIComponent(new URL(url).pathname.split('/').pop()).replace(/\.\w+$/, ''); } catch { /* the server reports bad links */ }
+  return addJob(name || 'image', async () => {
+    const res = await fetch(`${DESKTOP ? '/desktop/fetch' : '/api/download'}?url=${encodeURIComponent(url)}`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+    return res.arrayBuffer();
+  });
+}
+
+async function makeGif(j) {
+  if (j.blob.type === 'image/gif') return j.blob;
+  // Sent as an ArrayBuffer: the desktop window drops Blob bodies.
+  const res = await fetch('/api/convert', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: await j.blob.arrayBuffer() });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  return new Blob([await res.arrayBuffer()], { type: 'image/gif' });
+}
+
+async function runJob(j, what) {
+  if (what === 'remove') { state.jobs = state.jobs.filter(x => x !== j); URL.revokeObjectURL(j.src); renderJobs(); return; }
+  const kind = what === 'copy' ? 'gif' : what;
+  j.done = ''; j.busy = `Making the ${kind === 'gif' ? 'GIF' : 'WebM'}…`; renderJobs();
+  try {
+    const out = j.made[kind] ??= kind === 'gif' ? await makeGif(j) : await makeWebm(j.blob, p => { j.busy = `Making the WebM… ${p}%`; renderJobs(); });
+    const size = `${kind === 'gif' ? 'GIF' : 'WebM'}, ${fileSize(out.size)}`;
+    if (DESKTOP) {
+      const r = await api(`/desktop/${what === 'copy' ? 'copy' : 'save'}-file?name=${encodeURIComponent(j.name)}`, { method: 'POST', body: await out.arrayBuffer() });
+      j.done = what === 'copy' ? `Copied (${size}). Paste it anywhere.` : `Saved (${size}) to ${r.saved_to}`;
+    } else {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(out); a.download = `${j.name}.${EXT[out.type]}`; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      j.done = `Downloaded (${size})`;
+    }
+  } catch (err) { toast(err.message); j.done = err.message; }
+  j.busy = ''; renderJobs();
+}
+
+// WebM: the browser decodes the frames and encodes VP9; the file around them is written here.
+async function makeWebm(blob, progress) {
+  if (!window.ImageDecoder || !window.VideoEncoder) throw new Error("This browser can't make WebM files. Use Chrome, Edge or the desktop app.");
+  const dec = new ImageDecoder({ data: await blob.arrayBuffer(), type: blob.type });
+  await dec.tracks.ready; await dec.completed;
+  const count = dec.tracks.selectedTrack.frameCount;
+  const frames = []; let enc, failed, canvas, ctx, at = 0, w, h, lastPct = -1;
+  try {
+    for (let i = 0; i < count; i++) {
+      const { image } = await dec.decode({ frameIndex: i, completeFramesOnly: true });
+      const us = image.duration > 10000 ? image.duration : 100000;
+      if (!enc) {
+        // Video sizes must be even, so an odd edge loses one pixel.
+        w = Math.max(2, image.displayWidth & ~1); h = Math.max(2, image.displayHeight & ~1);
+        canvas = new OffscreenCanvas(w, h); ctx = canvas.getContext('2d', { alpha: false });
+        enc = new VideoEncoder({ error: e => { failed = e; }, output: c => { const data = new Uint8Array(c.byteLength); c.copyTo(data); frames.push({ data, ms: Math.round(c.timestamp / 1000), key: c.type === 'key' }); } });
+        const px = w * h, codec = px > 8912896 ? 'vp09.00.61.08' : px > 2228224 ? 'vp09.00.51.08' : 'vp09.00.41.08';
+        const config = { codec, width: w, height: h, bitrate: Math.min(40e6, Math.max(1.5e6, px * 25 * 0.2)), latencyMode: 'quality' };
+        if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("This picture's size can't be made into a WebM");
+        enc.configure(config);
+      }
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); ctx.drawImage(image, 0, 0);
+      image.close();
+      const f = new VideoFrame(canvas, { timestamp: at, duration: us });
+      enc.encode(f, { keyFrame: i % 100 === 0 }); f.close();
+      at += us;
+      while (enc.encodeQueueSize > 8 && !failed) await new Promise(r => setTimeout(r, 5));
+      if (failed) throw failed;
+      const pct = Math.floor((i + 1) / count * 10) * 10;
+      if (pct !== lastPct) progress(lastPct = pct);
+    }
+    await enc.flush();
+    if (failed) throw failed;
+  } finally { dec.close(); if (enc && enc.state !== 'closed') enc.close(); }
+  return new Blob(webmParts(frames, w, h, at / 1000), { type: 'video/webm' });
+}
+
+function webmParts(frames, w, h, ms) {
+  const bytes = n => { const o = []; do { o.unshift(n % 256); n = Math.floor(n / 256); } while (n); return o; };
+  const float = n => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, n); return b; };
+  const text = s => new TextEncoder().encode(s);
+  const len = p => p.reduce((n, x) => n + x.length, 0);
+  // An element: id, size as an 8-byte number, then its contents (a list of byte arrays).
+  const el = (id, body) => { const n = bytes(len(body)); return [new Uint8Array([...bytes(id), 1, ...Array(7 - n.length).fill(0), ...n]), ...body]; };
+  const num = (id, n) => el(id, [new Uint8Array(bytes(n))]);
+  const str = (id, s) => el(id, [text(s)]);
+  const head = el(0x1a45dfa3, [...num(0x4286, 1), ...num(0x42f7, 1), ...num(0x42f2, 4), ...num(0x42f3, 8), ...str(0x4282, 'webm'), ...num(0x4287, 2), ...num(0x4285, 2)]);
+  const info = el(0x1549a966, [...num(0x2ad7b1, 1000000), ...el(0x4489, [float(ms)]), ...str(0x4d80, 'Gif Loopvault'), ...str(0x5741, 'Gif Loopvault')]);
+  const track = el(0x1654ae6b, el(0xae, [...num(0xd7, 1), ...num(0x73c5, 1), ...num(0x9c, 0), ...str(0x86, 'V_VP9'), ...num(0x83, 1), ...el(0xe0, [...num(0xb0, w), ...num(0xba, h)])]));
+  const clusters = []; let cur;
+  for (const f of frames) {
+    // Times inside a cluster are 16-bit milliseconds.
+    if (!cur || f.key || f.ms - cur.ms > 30000) clusters.push(cur = { ms: f.ms, blocks: [], key: f.key });
+    const t = f.ms - cur.ms;
+    cur.blocks.push(...el(0xa3, [new Uint8Array([0x81, t >> 8, t & 255, f.key ? 0x80 : 0]), f.data]));
+  }
+  const parts = clusters.map(c => el(0x1f43b675, [...num(0xe7, c.ms), ...c.blocks]));
+  return [...head, ...el(0x18538067, [...info, ...track, ...parts.flat()])];
+}
+
+// Files, or pictures dragged from a web page, can be dropped anywhere.
+let ownDrag = false, dragDepth = 0;
+const dropHint = on => { document.querySelector('.dropping')?.remove(); if (on) document.body.insertAdjacentHTML('beforeend', '<div class="dropping">Drop to convert</div>'); };
+const takesDrop = e => !ownDrag && state.email && [...e.dataTransfer.types].some(t => t === 'Files' || t === 'text/uri-list');
+addEventListener('dragstart', () => { ownDrag = true; });
+addEventListener('dragend', () => { ownDrag = false; });
+addEventListener('dragenter', e => { if (takesDrop(e)) { e.preventDefault(); if (++dragDepth === 1) dropHint(true); } });
+addEventListener('dragleave', e => { if (takesDrop(e) && --dragDepth <= 0) { dragDepth = 0; dropHint(false); } });
+addEventListener('dragover', e => { if (takesDrop(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+addEventListener('drop', e => {
+  if (!takesDrop(e)) return;
+  e.preventDefault(); dragDepth = 0; dropHint(false);
+  const files = [...e.dataTransfer.files];
+  if (files.length) { addFiles(files); return; }
+  // A picture dragged from a page: its own address, not the page it links to.
+  const src = new DOMParser().parseFromString(e.dataTransfer.getData('text/html'), 'text/html').querySelector('img')?.src;
+  const link = /^https?:/.test(src || '') ? src : e.dataTransfer.getData('text/uri-list').split('\n').find(l => /^https?:/.test(l));
+  if (link) convertLink(link.trim());
+});
+addEventListener('paste', e => {
+  const files = [...e.clipboardData.files].filter(f => /^image\/(webp|gif)$/.test(f.type));
+  if (files.length && state.email) { e.preventDefault(); addFiles(files); }
+});
 
 // ---------- suggestions while typing ----------
 
@@ -519,8 +754,11 @@ function showSuggestions(items) {
     const label = typed && at === 0 ? `${esc(it.text.slice(0, typed.length))}<b>${esc(it.text.slice(typed.length))}</b>` : t;
     return `<div role="option" data-i="${i}"><i>${it.recent ? '🕘' : '🔍'}</i><span>${label}</span></div>`;
   }).join('');
+  if (!typed) box.insertAdjacentHTML('beforeend', '<div class="clear">Clear recent searches</div>');
   box.hidden = false;
-  box.querySelectorAll('div').forEach(d => d.onmousedown = e => { e.preventDefault(); pickSuggestion(suggestItems[+d.dataset.i].text); });
+  const clear = box.querySelector('.clear');
+  if (clear) clear.onmousedown = e => { e.preventDefault(); localStorage.removeItem(RECENT_KEY); box.hidden = true; };
+  box.querySelectorAll('[data-i]').forEach(d => d.onmousedown = e => { e.preventDefault(); pickSuggestion(suggestItems[+d.dataset.i].text); });
 }
 function pickSuggestion(text) { $('#q').value = text; $('#suggest').hidden = true; $('#searchForm').requestSubmit(); }
 function updateSuggestions() {
@@ -541,7 +779,7 @@ function updateSuggestions() {
 function suggestKeys(e) {
   const box = $('#suggest');
   if (!box || box.hidden || !suggestItems.length) return;
-  const rows = [...box.querySelectorAll('div')];
+  const rows = [...box.querySelectorAll('[data-i]')];
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
     suggestOn = e.key === 'ArrowDown' ? (suggestOn + 1) % rows.length : (suggestOn - 1 + rows.length) % rows.length;
@@ -566,7 +804,7 @@ function updateMore() {
 
 async function fetchPage(page) {
   const src = [...state.picked].join(',');
-  return api(`/api/search?q=${encodeURIComponent(state.query)}&sources=${encodeURIComponent(src)}&page=${page}`);
+  return api(`/api/search?q=${encodeURIComponent(state.query)}&sources=${encodeURIComponent(src)}&page=${page}&format=${state.format}`);
 }
 
 async function runSearch() {
@@ -612,7 +850,10 @@ async function loadMore() {
 function bindSearch() {
   $('#searchForm').onsubmit = e => {
     e.preventDefault();
-    state.query = $('#q').value.trim();
+    const typed = $('#q').value.trim();
+    // A link goes to the converter instead of being searched for.
+    if (/^https?:\/\/\S+$/i.test(typed)) { convertLink(typed); return; }
+    state.query = typed;
     $('#suggest').hidden = true;
     if (state.query) { remember(state.query); runSearch(); }
   };
@@ -621,6 +862,10 @@ function bindSearch() {
   qi.onfocus = updateSuggestions;
   qi.onkeydown = suggestKeys;
   qi.onblur = () => setTimeout(() => { const b = $('#suggest'); if (b) b.hidden = true; }, 100);
+  $('#format').onchange = e => {
+    state.format = e.target.value; localStorage.setItem('loopvault-format', state.format);
+    if (state.query) runSearch();
+  };
   $('#quality').onchange = async e => {
     state.quality = e.target.value; renderGrid();
     await putSetting({ quality: state.quality }, `Quality: ${e.target.selectedOptions[0].text}. Saved to your account.`);

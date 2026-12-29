@@ -4,6 +4,7 @@
 //! The JSON API under /api is shared by the web page and the future desktop app.
 //! Browsers authenticate with a cookie; other clients send `Authorization: Bearer <token>`.
 
+pub mod convert;
 mod sources;
 
 use axum::{
@@ -17,7 +18,7 @@ use rand::{distributions::Alphanumeric, Rng};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sources::{Gif, SafeSearch, Sources};
+use sources::{Format, Gif, SafeSearch, Sources};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -169,7 +170,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<(), String> {
         show_codes: cfg.show_codes && cfg.smtp.is_none(),
     };
 
-    println!("Loopvault on {}", app.public_url);
+    println!("Gif Loopvault on {}", app.public_url);
     let enabled = app.sources.enabled();
     if enabled.is_empty() {
         println!("No GIF sources are on");
@@ -192,6 +193,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<(), String> {
         .route("/api/search", get(search))
         .route("/api/suggest", get(suggest))
         .route("/api/size", get(size))
+        .route("/api/convert", post(convert_webp).layer(axum::extract::DefaultBodyLimit::max(MAX_GIF)))
         .route("/api/saved", get(list_saved).post(save))
         .route("/api/saved/{id}", delete(unsave))
         .route("/api/download", get(download))
@@ -288,9 +290,9 @@ async fn send_email(smtp: &Smtp, to: &str, link: &str, code: &str) -> Result<(),
     let msg = Message::builder()
         .from(smtp.from.parse().map_err(|e| format!("{e}"))?)
         .to(to.parse().map_err(|e| format!("{e}"))?)
-        .subject(format!("Your Loopvault sign-in code: {code}"))
+        .subject(format!("Your Gif Loopvault sign-in code: {code}"))
         .header(ContentType::TEXT_PLAIN)
-        .body(format!("Sign in to Loopvault:\n\n{link}\n\nOr enter this code: {code}\n\nThe link and code expire in 15 minutes. If you didn't ask for this, ignore this email.\n"))
+        .body(format!("Sign in to Gif Loopvault:\n\n{link}\n\nOr enter this code: {code}\n\nThe link and code expire in 15 minutes. If you didn't ask for this, ignore this email.\n"))
         .map_err(|e| e.to_string())?;
     let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
         .map_err(|e| e.to_string())?
@@ -410,6 +412,9 @@ struct SearchQuery {
     /// Page of results, from 0. Scrolling down asks for the next one.
     #[serde(default)]
     page: u32,
+    /// "gif" or "webp"; both when absent.
+    #[serde(default)]
+    format: String,
 }
 
 fn safe_search_of(app: &App, user_id: i64) -> SafeSearch {
@@ -534,7 +539,8 @@ async fn search(State(app): State<App>, headers: HeaderMap, Query(q): Query<Sear
         Some(list) => enabled.iter().copied().filter(|s| list.split(',').any(|x| x.trim() == *s)).collect(),
         None => enabled,
     };
-    let results = futures::future::join_all(picked.iter().map(|s| app.sources.search(s, query, safe, q.page.min(50)))).await;
+    let format = Format::parse(&q.format);
+    let results = futures::future::join_all(picked.iter().map(|s| app.sources.search(s, query, safe, q.page.min(50), format))).await;
 
     let mut lists: Vec<Vec<Gif>> = Vec::new();
     let mut errors = serde_json::Map::new();
@@ -667,7 +673,7 @@ async fn fetch_public(mut target: url::Url, head_only: bool) -> Result<reqwest::
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve(&host, addr)
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(if head_only { 20 } else { 150 }))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) loopvault/0.2")
             .build()
             .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "download failed"))?;
@@ -686,18 +692,38 @@ async fn fetch_public(mut target: url::Url, head_only: bool) -> Result<reqwest::
     Err(err(StatusCode::BAD_GATEWAY, "too many redirects"))
 }
 
+/// Turns the WebP in the request body into a GIF.
+async fn convert_webp(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult {
+    user_of(&app, &headers)?;
+    // Converting uses every core, so one at a time.
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = ONE.acquire().await.map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "converting failed"))?;
+    let gif = tokio::task::spawn_blocking(move || convert::webp_to_gif(&body))
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "converting failed"))?
+        .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    Ok(([(header::CONTENT_TYPE, "image/gif")], gif).into_response())
+}
+
+/// Imgur originals are often well over 40 MB.
+const MAX_GIF: usize = 150 * 1024 * 1024;
+
 async fn download(Query(q): Query<DownloadQuery>) -> ApiResult {
     let parsed = url::Url::parse(&q.url).map_err(|_| err(StatusCode::BAD_REQUEST, "bad address"))?;
     let resp = fetch_public(parsed, false).await?;
     if !resp.status().is_success() {
         return Err(err(StatusCode::BAD_GATEWAY, "the source refused the download"));
     }
-    if resp.content_length().unwrap_or(0) > 40 * 1024 * 1024 {
+    if resp.content_length().unwrap_or(0) > MAX_GIF as u64 {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "GIF is too large"));
     }
-    let bytes = resp.bytes().await.map_err(|_| err(StatusCode::BAD_GATEWAY, "download interrupted"))?;
-    if bytes.len() > 40 * 1024 * 1024 {
-        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "GIF is too large"));
+    let mut resp = resp;
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| err(StatusCode::BAD_GATEWAY, "download interrupted"))? {
+        if bytes.len() + chunk.len() > MAX_GIF {
+            return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "GIF is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let stem: String = q
         .name
@@ -707,10 +733,11 @@ async fn download(Query(q): Query<DownloadQuery>) -> ApiResult {
         .take(60)
         .collect();
     let stem = if stem.trim().is_empty() { "gif".to_string() } else { stem.trim().to_string() };
-    let disposition = format!("attachment; filename=\"{stem}.gif\"");
+    let (ext, mime) = convert::picture_kind(&bytes).ok_or_else(|| err(StatusCode::UNPROCESSABLE_ENTITY, "that link isn't a GIF or WebP image"))?;
+    let disposition = format!("attachment; filename=\"{stem}.{ext}\"");
     Ok((
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/gif")),
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
             (header::CONTENT_DISPOSITION, HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment"))),
         ],
         bytes,

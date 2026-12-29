@@ -20,6 +20,9 @@ pub struct Gif {
     /// A still frame shown until the mouse goes over the GIF, when the source has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still: Option<String>,
+    /// The source's own animated WebP of the same picture, full size and small.
+    #[serde(skip)]
+    pub webp: Option<(String, String)>,
     /// 0 when the source doesn't say.
     pub width: u32,
     pub height: u32,
@@ -49,6 +52,47 @@ impl SafeSearch {
             Self::Off => "off",
         }
     }
+}
+
+/// Which files a search returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum Format {
+    #[default]
+    Any,
+    Gif,
+    Webp,
+}
+
+impl Format {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "gif" => Self::Gif,
+            "webp" => Self::Webp,
+            _ => Self::Any,
+        }
+    }
+}
+
+fn is_webp(url: &str) -> bool {
+    url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".webp")
+}
+
+/// Keeps the results that fit `format`, switching to the source's WebP copy where that was asked for.
+fn pick_format(list: Vec<Gif>, format: Format) -> Vec<Gif> {
+    list.into_iter()
+        .filter_map(|mut g| match format {
+            Format::Any => Some(g),
+            Format::Gif => (!is_webp(&g.url)).then_some(g),
+            Format::Webp => {
+                if let Some((full, small)) = g.webp.take() {
+                    (g.url, g.preview) = (full, small);
+                    // Saved separately from the GIF version.
+                    g.id.push_str("-webp");
+                }
+                is_webp(&g.url).then_some(g)
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -86,14 +130,24 @@ impl Sources {
     }
 
     /// One page of results; `page` starts at 0. An empty page means that source has no more.
-    pub async fn search(&self, source: &str, q: &str, safe: SafeSearch, page: u32) -> Result<Vec<Gif>, String> {
+    pub async fn search(&self, source: &str, q: &str, safe: SafeSearch, page: u32, format: Format) -> Result<Vec<Gif>, String> {
+        let webp = format == Format::Webp;
+        // Imgur and Reddit have no animated WebP copies.
+        if webp && matches!(source, "imgur" | "reddit") {
+            return Ok(Vec::new());
+        }
+        let list = self.search_all(source, q, safe, page, webp).await?;
+        Ok(pick_format(list, format))
+    }
+
+    async fn search_all(&self, source: &str, q: &str, safe: SafeSearch, page: u32, webp: bool) -> Result<Vec<Gif>, String> {
         match source {
             "giphy" if self.giphy_key.is_some() => self.giphy_api(q, safe, page).await,
             // The search pages these read from only hold a first page.
             "giphy" | "tenor" | "reddit" if page > 0 => Ok(Vec::new()),
             "giphy" => self.giphy_web(q).await,
             "tenor" => self.tenor_web(q).await,
-            "bing" => self.bing(q, safe, page).await,
+            "bing" => self.bing(q, safe, page, webp).await,
             "imgur" => self.imgur(q, page).await,
             "google" => self.google_cached(q, safe, page).await,
             "klipy" => self.klipy(q, safe, page).await,
@@ -165,6 +219,7 @@ impl Sources {
                     url: orig["url"].as_str()?.into(),
                     preview: small["url"].as_str().or(orig["url"].as_str())?.into(),
                     still: g["images"]["fixed_width_still"]["url"].as_str().map(String::from),
+                    webp: orig["webp"].as_str().map(|u| (u.to_string(), small["webp"].as_str().unwrap_or(u).to_string())),
                     width: num(&small["width"]).or(num(&orig["width"])).unwrap_or(0),
                     height: num(&small["height"]).or(num(&orig["height"])).unwrap_or(0),
                 })
@@ -183,6 +238,7 @@ impl Sources {
                 url: format!("https://media.giphy.com/media/{id}/giphy.gif"),
                 preview: format!("https://media.giphy.com/media/{id}/200w.gif"),
                 still: Some(format!("https://media.giphy.com/media/{id}/200w_s.gif")),
+                webp: Some((format!("https://media.giphy.com/media/{id}/giphy.webp"), format!("https://media.giphy.com/media/{id}/200w.webp"))),
                 id,
                 title: q.to_string(),
                 width: 0,
@@ -207,7 +263,9 @@ impl Sources {
         Ok(tenor_results(&page))
     }
 
-    async fn bing(&self, q: &str, safe: SafeSearch, page: u32) -> Result<Vec<Gif>, String> {
+    async fn bing(&self, q: &str, safe: SafeSearch, page: u32, webp: bool) -> Result<Vec<Gif>, String> {
+        // Bing has no WebP filter; the word brings up more of them.
+        let q: &str = &if webp { format!("{q} webp") } else { q.to_string() };
         let adlt = match safe {
             SafeSearch::Strict => "strict",
             SafeSearch::Moderate => "moderate",
@@ -277,6 +335,7 @@ impl Sources {
                     preview: url.clone(),
                     url,
                     still: None,
+                    webp: None,
                     width: num(&g["original_width"]).unwrap_or(0),
                     height: num(&g["original_height"]).unwrap_or(0),
                 })
@@ -314,6 +373,7 @@ impl Sources {
                     url: full["url"].as_str()?.into(),
                     preview: small["url"].as_str()?.into(),
                     still: None,
+                    webp: file["hd"]["webp"]["url"].as_str().map(|u| (u.to_string(), file["sm"]["webp"]["url"].as_str().unwrap_or(u).to_string())),
                     width: num(&small["width"]).unwrap_or(0),
                     height: num(&small["height"]).unwrap_or(0),
                 })
@@ -389,6 +449,7 @@ impl Sources {
                     preview: small["url"].as_str().map(String::from).unwrap_or_else(|| url.clone()),
                     url,
                     still: None,
+                    webp: None,
                     width: num(&small["width"]).unwrap_or(0),
                     height: num(&small["height"]).unwrap_or(0),
                 })
@@ -429,6 +490,7 @@ pub fn imgur_results(page: &str) -> Vec<Gif> {
             // Imgur's GIFs can be hundreds of MB; its MP4 copy plays the same and is far smaller.
             preview: format!("https://i.imgur.com/{id}.mp4"),
             still: Some(format!("https://i.imgur.com/{id}m.jpg")),
+            webp: None,
             width: 0,
             height: 0,
         });
@@ -436,7 +498,7 @@ pub fn imgur_results(page: &str) -> Vec<Gif> {
     out
 }
 
-/// Width and height from the start of a GIF or PNG file, when the bytes are one.
+/// Width and height from the start of a GIF, PNG or WebP file, when the bytes are one.
 pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     if b.len() >= 10 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) {
         let w = u16::from_le_bytes([b[6], b[7]]) as u32;
@@ -447,6 +509,18 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
         return (w > 0 && h > 0).then_some((w, h));
+    }
+    if b.len() >= 30 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        let n = |i: usize| b[i] as u32;
+        return match &b[12..16] {
+            b"VP8X" => Some((1 + (n(24) | n(25) << 8 | n(26) << 16), 1 + (n(27) | n(28) << 8 | n(29) << 16))),
+            b"VP8L" => {
+                let v = n(21) | n(22) << 8 | n(23) << 16 | n(24) << 24;
+                Some((1 + (v & 0x3fff), 1 + (v >> 14 & 0x3fff)))
+            }
+            b"VP8 " => Some(((n(26) | n(27) << 8) & 0x3fff, (n(28) | n(29) << 8) & 0x3fff)),
+            _ => None,
+        };
     }
     None
 }
@@ -499,6 +573,7 @@ fn collect_tenor(v: &Value, out: &mut Vec<Gif>, seen: &mut std::collections::Has
                             url: full.to_string(),
                             preview: small["url"].as_str().unwrap_or(full).to_string(),
                             still: formats["gifpreview"]["url"].as_str().map(String::from),
+                            webp: formats["webp"]["url"].as_str().map(|u| (u.to_string(), formats["tinywebp"]["url"].as_str().unwrap_or(u).to_string())),
                             width: dims.and_then(|d| num(&d[0])).unwrap_or(0),
                             height: dims.and_then(|d| num(&d[1])).unwrap_or(0),
                         });
@@ -528,7 +603,7 @@ pub fn bing_results(page: &str) -> Vec<Gif> {
         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
         let Some(url) = v["murl"].as_str() else { continue };
         let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        if !url.starts_with("https://") || !path.ends_with(".gif") || !seen.insert(url.to_string()) {
+        if !url.starts_with("https://") || !(path.ends_with(".gif") || path.ends_with(".webp")) || !seen.insert(url.to_string()) {
             continue;
         }
         out.push(Gif {
@@ -538,6 +613,7 @@ pub fn bing_results(page: &str) -> Vec<Gif> {
             url: url.to_string(),
             preview: url.to_string(),
             still: None,
+            webp: None,
             width: 0,
             height: 0,
         });
@@ -632,6 +708,20 @@ mod tests {
     fn sizes() {
         assert_eq!(image_size(b"GIF89a\xe0\x01\x0e\x01rest"), Some((480, 270)));
         assert_eq!(image_size(b"not an image at all"), None);
+        assert_eq!(image_size(b"RIFF\x8c\x27\x07\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\xdf\x01\0\x0d\x01\0"), Some((480, 270)));
+    }
+
+    #[test]
+    fn formats() {
+        let g = |url: &str, webp: Option<(String, String)>| Gif {
+            source: "x".into(), id: "1".into(), title: String::new(), url: url.into(), preview: url.into(), still: None, webp, width: 0, height: 0,
+        };
+        let list = vec![g("https://a/1.gif", Some(("https://a/1.webp".into(), "https://a/s.webp".into()))), g("https://a/2.gif", None), g("https://a/3.webp?x=1", None)];
+        assert_eq!(pick_format(list.clone(), Format::Any).len(), 3);
+        assert_eq!(pick_format(list.clone(), Format::Gif).len(), 2);
+        let w = pick_format(list, Format::Webp);
+        assert_eq!(w.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["1-webp", "1"]);
+        assert_eq!(w[0].preview, "https://a/s.webp");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Loopvault for Windows: the Loopvault screens in a native window, signed in to the
+//! Gif Loopvault for Windows: the web app's screens in a native window, signed in to the
 //! same account as the website, with every saved GIF kept in Pictures\Loopvault.
 //!
 //! - Lives in the tray; a global hotkey (Ctrl+Alt+G, or the first free fallback) opens it. Closing the window hides it.
@@ -23,7 +23,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Icon as WindowIcon, Window, WindowBuilder},
@@ -33,10 +33,11 @@ use tray_icon::{
     MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
 };
 use wry::http::{header, Method, Request, Response, StatusCode};
-use wry::{WebContext, WebViewBuilder};
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 const PAGE: &str = include_str!("../../static/index.html");
 const TRAY_RGBA: &[u8] = include_bytes!("../assets/tray32.rgba");
+const BIG_DOWNLOAD: Duration = Duration::from_secs(180);
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// Held by the running copy; a second launch tells it to show itself and exits.
 const INSTANCE_PORT: u16 = 47381;
@@ -82,6 +83,11 @@ struct Config {
     /// Server time of the last finished sync; the next one asks only for later changes.
     #[serde(default)]
     synced_until: i64,
+    /// Where the window was last: x, y, width, height in physical pixels.
+    #[serde(default)]
+    window: Option<[i32; 4]>,
+    #[serde(default)]
+    maximized: bool,
     // GIF source keys for the built-in server.
     #[serde(default)]
     giphy_key: String,
@@ -161,10 +167,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let start_hidden = args.iter().any(|a| a == "--hidden");
     let restarted = args.iter().any(|a| a == "--restarted");
-    let Some(instance_lock) = claim_instance(restarted) else { return };
+    // Test builds can run beside the installed app, with their own data.
+    let test_dir = std::env::var_os("LOOPVAULT_TEST_DIR").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
+    let instance_port = if test_dir.is_some() { INSTANCE_PORT + 1 } else { INSTANCE_PORT };
+    let Some(instance_lock) = claim_instance(instance_port, restarted) else { return };
 
+    // Still named Loopvault: settings, saves and GIF copies from before the rename live there.
     let data_dir = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Loopvault");
     let folder = dirs::picture_dir().unwrap_or_else(|| data_dir.clone()).join("Loopvault");
+    let (data_dir, folder) = match &test_dir {
+        Some(d) => (d.join("data"), d.join("pictures")),
+        None => (data_dir, folder),
+    };
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = std::fs::create_dir_all(&folder);
 
@@ -226,11 +240,16 @@ fn main() {
     }
 
     let syncer = app.clone();
-    std::thread::spawn(move || loop {
-        if let Err(e) = sync(&syncer) {
-            eprintln!("sync: {e}");
+    std::thread::spawn(move || {
+        // The first sync goes through every save, so copies missed earlier are fetched.
+        let mut full = true;
+        loop {
+            match sync(&syncer, full) {
+                Ok(()) => full = false,
+                Err(e) => eprintln!("sync: {e}"),
+            }
+            let _ = rx.recv_timeout(SYNC_EVERY);
         }
-        let _ = rx.recv_timeout(SYNC_EVERY);
     });
 
     let hotkeys = GlobalHotKeyManager::new().ok();
@@ -248,11 +267,11 @@ fn main() {
     }
     let hotkey_label = app.hotkey_label.lock().map(|l| l.clone()).unwrap_or_default();
     if hotkey.is_none() {
-        app.problem("Every Loopvault hotkey is taken by other programs, so the hotkey is off. Use the tray icon.".into());
+        app.problem("Every Gif Loopvault hotkey is taken by other programs, so the hotkey is off. Use the tray icon.".into());
     }
 
     let window = WindowBuilder::new()
-        .with_title("Loopvault")
+        .with_title("Gif Loopvault")
         .with_window_icon(window_icon())
         .with_inner_size(LogicalSize::new(1200.0, 820.0))
         .with_min_inner_size(LogicalSize::new(520.0, 480.0))
@@ -260,9 +279,30 @@ fn main() {
         .build(&event_loop)
         .expect("window");
 
+    if let Some([x, y, w, h]) = cfg.window {
+        // Only where its title bar would land on a screen that is still connected.
+        let on_screen = window.available_monitors().any(|m| {
+            let (p, s) = (m.position(), m.size());
+            title_bar_visible([x, y, w], [p.x, p.y, s.width as i32, s.height as i32])
+        });
+        if on_screen && w >= 300 && h >= 300 {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+            window.set_inner_size(PhysicalSize::new(w as u32, h as u32));
+        }
+    }
+    if cfg.maximized && !start_hidden {
+        window.set_maximized(true);
+    }
+
     let mut context = WebContext::new(Some(data_dir.join("webview")));
     let handler_app = app.clone();
-    let _webview = WebViewBuilder::new_with_web_context(&mut context)
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context);
+    if test_dir.is_some() {
+        builder = builder.with_additional_browser_args("--remote-debugging-port=9333 --remote-allow-origins=*");
+    }
+    let _webview = builder
+        // https makes the page a secure context, which the clipboard and the WebM encoder need.
+        .with_https_scheme(true)
         .with_asynchronous_custom_protocol("loopvault".into(), move |_id, request, responder| {
             let app = handler_app.clone();
             std::thread::spawn(move || responder.respond(handle(&app, request)));
@@ -273,7 +313,7 @@ fn main() {
 
     let menu = Menu::new();
     let open_item = MenuItem::new(
-        if hotkey_label.is_empty() { "Open Loopvault".to_string() } else { format!("Open Loopvault\t{hotkey_label}") },
+        if hotkey_label.is_empty() { "Open Gif Loopvault".to_string() } else { format!("Open Gif Loopvault\t{hotkey_label}") },
         true,
         None,
     );
@@ -298,12 +338,15 @@ fn main() {
                 tray = TrayIconBuilder::new()
                     .with_menu(Box::new(menu.clone()))
                     .with_menu_on_left_click(false)
-                    .with_tooltip(if hotkey_label.is_empty() { "Loopvault".to_string() } else { format!("Loopvault ({hotkey_label})") })
+                    .with_tooltip(if hotkey_label.is_empty() { "Gif Loopvault".to_string() } else { format!("Gif Loopvault ({hotkey_label})") })
                     .with_icon(tray_image())
                     .build()
                     .ok();
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => window.set_visible(false),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                remember_window(&app, &window);
+                window.set_visible(false);
+            }
             Event::UserEvent(UserEvent::Show) => show(&window),
             Event::UserEvent(UserEvent::HotKey(e)) => {
                 if hotkey.is_some_and(|h| h.id() == e.id) && e.state == HotKeyState::Pressed {
@@ -325,6 +368,7 @@ fn main() {
                     set_start_with_windows(on);
                     startup_item.set_checked(starts_with_windows());
                 } else if e.id == quit_item.id() {
+                    remember_window(&app, &window);
                     tray.take();
                     *flow = ControlFlow::Exit;
                 }
@@ -342,6 +386,27 @@ fn main() {
                 *flow = ControlFlow::Exit;
             }
             _ => {}
+        }
+    });
+}
+
+fn title_bar_visible([x, y, w]: [i32; 3], [mx, my, mw, mh]: [i32; 4]) -> bool {
+    x + w > mx + 100 && x < mx + mw - 100 && y >= my - 10 && y < my + mh - 50
+}
+
+fn remember_window(app: &Desktop, window: &Window) {
+    if window.is_minimized() || !window.is_visible() {
+        return;
+    }
+    let maximized = window.is_maximized();
+    let place = window.outer_position().ok().map(|p| {
+        let s = window.inner_size();
+        [p.x, p.y, s.width as i32, s.height as i32]
+    });
+    app.update(|c| {
+        c.maximized = maximized;
+        if !maximized {
+            c.window = place.or(c.window);
         }
     });
 }
@@ -369,16 +434,16 @@ fn window_icon() -> Option<WindowIcon> {
 }
 
 /// Returns the lock that marks this as the running copy, or `None` after asking that copy to show itself.
-fn claim_instance(restarted: bool) -> Option<TcpListener> {
+fn claim_instance(port: u16, restarted: bool) -> Option<TcpListener> {
     // A restart waits for the old copy to finish closing.
     let tries = if restarted { 50 } else { 1 };
     for _ in 0..tries {
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
             return Some(l);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if let Ok(mut s) = TcpStream::connect(("127.0.0.1", INSTANCE_PORT)) {
+    if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
         let _ = s.write_all(b"show");
     }
     None
@@ -423,7 +488,7 @@ fn open_in_explorer(path: &std::path::Path) {
 
 fn starts_with_windows() -> bool {
     hidden_command("reg")
-        .args(["query", RUN_KEY, "/v", "Loopvault"])
+        .args(["query", RUN_KEY, "/v", "Gif Loopvault"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -433,10 +498,10 @@ fn set_start_with_windows(on: bool) {
     let mut cmd = hidden_command("reg");
     if on {
         let Ok(exe) = std::env::current_exe() else { return };
-        cmd.args(["add", RUN_KEY, "/v", "Loopvault", "/t", "REG_SZ", "/f", "/d"])
+        cmd.args(["add", RUN_KEY, "/v", "Gif Loopvault", "/t", "REG_SZ", "/f", "/d"])
             .arg(format!("\"{}\" --hidden", exe.display()));
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "Loopvault", "/f"]);
+        cmd.args(["delete", RUN_KEY, "/v", "Gif Loopvault", "/f"]);
     }
     let _ = cmd.output();
 }
@@ -482,6 +547,10 @@ fn handle(app: &Desktop, req: Request<Vec<u8>>) -> Reply {
             json_reply(StatusCode::OK, json!({ "ok": true }))
         }
         (&Method::POST, "/desktop/copy-gif") => copy_gif(app, req.body()),
+        (&Method::POST, "/desktop/copy-file") => put_on_clipboard(req.body(), None, &file_name(query.as_deref())),
+        // The bytes themselves, for the Convert tab; /api/download here saves to disk.
+        (&Method::GET, "/desktop/fetch") => forward(app, Method::GET, "/api/download", query.as_deref(), Vec::new()),
+        (&Method::POST, "/desktop/save-file") => save_file(app, query.as_deref(), req.body()),
         (&Method::POST, "/desktop/open-folder") => {
             open_in_explorer(&app.folder);
             json_reply(StatusCode::OK, json!({ "ok": true }))
@@ -566,6 +635,9 @@ fn forward(app: &Desktop, method: Method, path: &str, query: Option<&str>, body:
         if let Some(t) = &c.token {
             rb = rb.bearer_auth(t);
         }
+        if path == "/api/download" || path == "/api/convert" {
+            rb = rb.timeout(BIG_DOWNLOAD);
+        }
         match rb.send() {
             Ok(resp) => {
                 let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -575,7 +647,10 @@ fn forward(app: &Desktop, method: Method, path: &str, query: Option<&str>, body:
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/json")
                     .to_string();
-                return reply(status, &ct, resp.bytes().map(|b| b.to_vec()).unwrap_or_default());
+                return match resp.bytes() {
+                    Ok(b) => reply(status, &ct, b.to_vec()),
+                    Err(_) => fail(StatusCode::BAD_GATEWAY, "the connection dropped partway"),
+                };
             }
             Err(e) if e.is_connect() && attempt < attempts => std::thread::sleep(Duration::from_millis(200)),
             Err(_) => break,
@@ -584,7 +659,7 @@ fn forward(app: &Desktop, method: Method, path: &str, query: Option<&str>, body:
     let msg = if c.run_server {
         "The built-in server isn't running. Check Settings.".to_string()
     } else {
-        format!("Can't reach the Loopvault server at {server}")
+        format!("Can't reach the Gif Loopvault server at {server}")
     };
     fail(StatusCode::BAD_GATEWAY, &msg)
 }
@@ -611,17 +686,37 @@ fn verify(app: &Desktop, body: &[u8]) -> Reply {
     json_reply(StatusCode::OK, json!({ "email": email }))
 }
 
+fn file_name(query: Option<&str>) -> String {
+    query
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("name=")))
+        .map(percent_decode)
+        .unwrap_or_else(|| "gif".into())
+}
+
+/// Keeps a file the Convert tab made.
+fn save_file(app: &Desktop, query: Option<&str>, body: &[u8]) -> Reply {
+    let ext = match loopvault::convert::picture_kind(body) {
+        Some((ext, _)) => ext,
+        // WebM's first four bytes.
+        None if body.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => "webm",
+        None => return fail(StatusCode::BAD_REQUEST, "nothing to save"),
+    };
+    let path = unique_path(&app.folder, &safe_name(&file_name(query)), ext);
+    match std::fs::write(&path, body) {
+        Ok(()) => json_reply(StatusCode::OK, json!({ "saved_to": path.display().to_string() })),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("couldn't write the file: {e}")),
+    }
+}
+
 /// Saves a GIF straight into the Loopvault folder instead of a browser download.
 fn download(app: &Desktop, query: Option<&str>) -> Reply {
     let out = forward(app, Method::GET, "/api/download", query, Vec::new());
     if !out.status().is_success() {
         return out;
     }
-    let name = query
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("name=")))
-        .map(percent_decode)
-        .unwrap_or_else(|| "gif".into());
-    let path = unique_path(&app.folder, &safe_name(&name));
+    let name = file_name(query);
+    let ext = loopvault::convert::picture_kind(out.body()).map_or("gif", |k| k.0);
+    let path = unique_path(&app.folder, &safe_name(&name), ext);
     match std::fs::write(&path, out.body()) {
         Ok(()) => json_reply(StatusCode::OK, json!({ "saved_to": path.display().to_string() })),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("couldn't write the file: {e}")),
@@ -667,7 +762,7 @@ $files = New-Object System.Collections.Specialized.StringCollection
 $d.SetFileDropList($files)
 $d.SetData([System.Windows.Forms.DataFormats]::Html, [IO.File]::ReadAllText($env:LV_HTML, [Text.Encoding]::UTF8))
 $d.SetData('GIF', (New-Object IO.MemoryStream (,[IO.File]::ReadAllBytes($env:LV_GIF))))
-$d.SetText($env:LV_URL)
+if ($env:LV_URL) { $d.SetText($env:LV_URL) }
 $img = [System.Drawing.Image]::FromFile($env:LV_GIF)
 $d.SetImage($img)
 [System.Windows.Forms.Clipboard]::SetDataObject($d, $true, 5, 100)
@@ -688,7 +783,18 @@ fn copy_gif(app: &Desktop, body: &[u8]) -> Reply {
     if !out.status().is_success() {
         return out;
     }
-    let bytes = out.body();
+    match loopvault::convert::picture_kind(out.body()) {
+        // Few programs animate a pasted WebP, so it is pasted as a GIF.
+        Some(("webp", _)) => match loopvault::convert::webp_to_gif(out.body()) {
+            Ok(gif) => put_on_clipboard(&gif, None, title),
+            Err(e) => fail(StatusCode::UNPROCESSABLE_ENTITY, &e),
+        },
+        _ => put_on_clipboard(out.body(), Some(url), title),
+    }
+}
+
+/// `link` is the GIF's web address, when it has one.
+fn put_on_clipboard(bytes: &[u8], link: Option<&str>, title: &str) -> Reply {
     let Some((w, h)) = gif_size(bytes) else {
         return fail(StatusCode::BAD_GATEWAY, "that file isn't a GIF");
     };
@@ -700,9 +806,13 @@ fn copy_gif(app: &Desktop, body: &[u8]) -> Reply {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let gif = unique_path(&dir, &safe_name(title));
+    let gif = unique_path(&dir, &safe_name(title), "gif");
+    let src = link.map(String::from).unwrap_or_else(|| {
+        let path = gif.display().to_string().replace('\\', "/");
+        format!("file:///{}", path.split('/').map(|p| if p.ends_with(':') { p.into() } else { percent_encode(p) }).collect::<Vec<_>>().join("/"))
+    });
     let html = dir.join("clipboard.html");
-    let fragment = format!("<img src=\"{}\" width=\"{w}\" height=\"{h}\" alt=\"{}\">", html_escape(url), html_escape(title));
+    let fragment = format!("<img src=\"{}\" width=\"{w}\" height=\"{h}\" alt=\"{}\">", html_escape(&src), html_escape(title));
     if std::fs::write(&gif, bytes).and_then(|_| std::fs::write(&html, cf_html(&fragment))).is_err() {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "couldn't write the GIF");
     }
@@ -710,7 +820,7 @@ fn copy_gif(app: &Desktop, body: &[u8]) -> Reply {
         .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", COPY_SCRIPT])
         .env("LV_GIF", &gif)
         .env("LV_HTML", &html)
-        .env("LV_URL", url)
+        .env("LV_URL", link.unwrap_or(""))
         .output();
     match done {
         Ok(o) if o.status.success() => json_reply(StatusCode::OK, json!({ "width": w, "height": h })),
@@ -720,10 +830,11 @@ fn copy_gif(app: &Desktop, body: &[u8]) -> Reply {
 
 // ---------- keeping Pictures\Loopvault\Saved in step with the account ----------
 
-fn sync(app: &Desktop) -> Result<(), String> {
+/// Brings the folder up to date. `full` checks every save instead of only the recent changes.
+fn sync(app: &Desktop, full: bool) -> Result<(), String> {
     let c = app.config();
     let Some(token) = c.token.clone() else { return Ok(()) };
-    let url = format!("{}/api/saved?since={}", c.server_url(), c.synced_until);
+    let url = format!("{}/api/saved?since={}", c.server_url(), if full { 0 } else { c.synced_until });
     let resp = app.http.get(url).bearer_auth(token).send().map_err(|e| e.to_string())?;
     if resp.status().as_u16() == 401 {
         app.update(Config::sign_out);
@@ -732,8 +843,13 @@ fn sync(app: &Desktop) -> Result<(), String> {
     let v: Value = resp.json().map_err(|e| e.to_string())?;
     let synced_dir = app.folder.join("Saved");
     std::fs::create_dir_all(&synced_dir).map_err(|e| e.to_string())?;
+    let mut retry = false;
     for g in v["saved"].as_array().into_iter().flatten() {
         let file = synced_dir.join(synced_file_name(g));
+        if file.extension().is_some_and(|e| e == "webp") {
+            // Before 0.7 WebP copies were named .gif.
+            let _ = std::fs::rename(file.with_extension("gif"), &file);
+        }
         if g["deleted"].as_bool() == Some(true) {
             let _ = std::fs::remove_file(&file);
             continue;
@@ -742,12 +858,22 @@ fn sync(app: &Desktop) -> Result<(), String> {
             continue;
         }
         let Some(src) = g["url"].as_str() else { continue };
-        match app.http.get(src).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+        match app.http.get(src).timeout(BIG_DOWNLOAD).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
             Ok(bytes) => {
-                let _ = std::fs::write(&file, &bytes);
+                if std::fs::write(&file, &bytes).is_err() {
+                    let _ = std::fs::remove_file(&file);
+                    retry = true;
+                }
             }
-            Err(e) => eprintln!("sync: couldn't fetch {src}: {e}"),
+            Err(e) => {
+                eprintln!("sync: couldn't fetch {src}: {e}");
+                // A refusal (deleted, forbidden) won't change; anything else is worth another try.
+                retry |= !e.status().is_some_and(|s| s.is_client_error() && s.as_u16() != 429);
+            }
         }
+    }
+    if retry {
+        return Err("some GIFs didn't download; trying again next time".into());
     }
     if let Some(t) = v["server_time"].as_i64() {
         // Re-read from a second earlier next time, so a change in the same second isn't missed.
@@ -764,10 +890,12 @@ fn synced_file_name(g: &Value) -> String {
         g["source"].as_str().unwrap_or("gif"),
         g["source_id"].as_str().unwrap_or("0")
     ));
+    let path = g["url"].as_str().unwrap_or("").split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let ext = if path.ends_with(".webp") { "webp" } else { "gif" };
     if title == "gif" {
-        format!("{id}.gif")
+        format!("{id}.{ext}")
     } else {
-        format!("{} [{id}].gif", title.trim())
+        format!("{} [{id}].{ext}", title.trim())
     }
 }
 
@@ -784,12 +912,12 @@ fn safe_name(s: &str) -> String {
     }
 }
 
-fn unique_path(dir: &std::path::Path, stem: &str) -> PathBuf {
+fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
     let stem: String = stem.chars().take(60).collect();
-    let mut path = dir.join(format!("{stem}.gif"));
+    let mut path = dir.join(format!("{stem}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("{stem} ({n}).gif"));
+        path = dir.join(format!("{stem} ({n}).{ext}"));
         n += 1;
     }
     path
@@ -837,6 +965,16 @@ mod tests {
         assert_eq!(synced_file_name(&g), "Mind blown [giphy-abc].gif");
         let g = json!({ "title": "", "source": "reddit", "source_id": "x1" });
         assert_eq!(synced_file_name(&g), "reddit-x1.gif");
+        let g = json!({ "title": "Hi", "source": "tenor", "source_id": "7-webp", "url": "https://a.b/c.webp?x" });
+        assert_eq!(synced_file_name(&g), "Hi [tenor-7-webp].webp");
+    }
+
+    #[test]
+    fn window_place() {
+        let screen = [0, 0, 1920, 1080];
+        assert!(title_bar_visible([100, 100, 1200], screen));
+        assert!(!title_bar_visible([2500, 100, 1200], screen), "on a monitor that is gone");
+        assert!(!title_bar_visible([100, 1070, 1200], screen));
     }
 
     #[test]
